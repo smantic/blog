@@ -1,7 +1,10 @@
 name: Deploy
 
+# A push to main and a release push the image. A pull request builds it, and pushes nothing.
 on:
-  push: 
+  push:
+    branches: [ main ]
+  pull_request:
     branches: [ main ]
   release:
     types:
@@ -14,7 +17,9 @@ env:
 
 jobs:
   build-and-push-image:
-    runs-on: ubuntu-latest
+    # A pod on ripper, in an image with git and curl as GitHub's runners had them (homelab's docs/runners.md).
+    runs-on: ripper
+    container: buildpack-deps:bookworm-scm@sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae
     permissions:
       contents: read
       packages: write
@@ -24,13 +29,6 @@ jobs:
         uses: actions/checkout@v3
         with:
           submodules: recursive
-
-      - name: Log in to the Container registry
-        uses: docker/login-action@f054a8b539a109f9f41c372932f1ae047eff08c9
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
@@ -44,31 +42,29 @@ jobs:
           hugo-version: '0.119.0'
           extended: true
 
-      - name: build site 
-        run: hugo 
+      - name: build site
+        run: hugo
 
+      # The run's own token logs in to the registry, where kaniko's step reads it from DOCKER_CONFIG.
+      - name: Log in to the Container registry
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/docker"
+          auth=$(printf '%s:%s' "$GITHUB_REPOSITORY_OWNER" "$TOKEN" | base64 -w0)
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" > "$RUNNER_TEMP/docker/config.json"
+
+      # kaniko builds the image with no Docker daemon and no privilege.
       - name: Build and push Docker image
-        uses: docker/build-push-action@ad44023a93711e3deb337508980b4b5e9bcdc5dc
+        uses: docker://ghcr.io/osscontainertools/kaniko:v1.29.4-debug@sha256:7530b84d61662a85932d563bfc100cfa81918ec50d3ec6c779b87c30caa660df
+        env:
+          DOCKER_CONFIG: /__w/_temp/docker
         with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Tailscale
-        uses: tailscale/github-action@v2
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: 'tag:ci'
-
-      - name: Kubernetes context
-        uses: Azure/k8s-set-context@v1
-        with:
-          method: kubeconfig
-          kubeconfig: ${{ secrets.KUBE_CONFIG }}
-          namespace: default
-
-      - name: Deploy
-        run: kubectl rollout restart deployment blog
-     
+          entrypoint: /kaniko/executor
+          args: >-
+            --context=dir:///github/workspace --dockerfile=Dockerfile --ignore-path=/busybox
+            --registry-mirror=mirror.gcr.io
+            --label=org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            --label=org.opencontainers.image.revision=${{ github.sha }}
+            ${{ github.event_name == 'pull_request' && '--no-push' || format('--destination={0}', join(fromJSON(steps.meta.outputs.json).tags, ' --destination=')) }}
